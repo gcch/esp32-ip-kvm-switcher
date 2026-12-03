@@ -10,6 +10,7 @@
 #include <LittleFS.h>
 #include <ArduinoJson.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <Update.h>
@@ -22,7 +23,10 @@
 #include <sys/time.h>
 
 #ifndef BUILD_NUMBER
-#define BUILD_NUMBER "unknown"
+#define BUILD_NUMBER "unversioned"
+#endif
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION BUILD_NUMBER
 #endif
 
 // =====================
@@ -72,6 +76,9 @@ static bool NTP_ENABLED = true;
 static char NTP_SERVER1[64];
 static char NTP_SERVER2[64];
 static char TZ_STRING[48];       // POSIX TZ string, e.g. "JST-9"
+static bool SYSLOG_ENABLED = false;
+static char SYSLOG_SERVER[64];
+static uint16_t SYSLOG_PORT = 514;
 
 // =====================
 // GPIO pin definitions
@@ -79,11 +86,14 @@ static char TZ_STRING[48];       // POSIX TZ string, e.g. "JST-9"
 // Relay outputs (D0, D1, D2, D3 on the Seeed Studio XIAO boards).
 // On the S3, GPIO0 is the BOOT button, so it must not be used as a relay output.
 // Adjust the list below when using a different board.
-#if CONFIG_IDF_TARGET_ESP32S3
-const int RELAY_PINS[4] = {1, 2, 3, 4};   // XIAO ESP32-S3: D0, D1, D2, D3
-#else
-const int RELAY_PINS[4] = {0, 1, 2, 21};  // XIAO ESP32-C6: D0, D1, D2, D3
-#endif
+static const int DEFAULT_RELAY_PINS[4] = {
+  #if CONFIG_IDF_TARGET_ESP32S3
+  1, 2, 3, 4  // XIAO ESP32-S3: D0, D1, D2, D3
+  #else
+  0, 1, 2, 21 // XIAO ESP32-C6: D0, D1, D2, D3
+  #endif
+};
+int RELAY_PINS[4];
 const int NUM_CHANNELS  = 4;
 
 // BOOT button (active low). Override at build time with -DBOOT_BUTTON_PIN=<gpio> if needed.
@@ -174,6 +184,14 @@ struct LogReadResult {
   bool     more;    // more data is available right now
 };
 
+static WiFiUDP syslogUdp;
+static char syslogLine[384];
+static size_t syslogLineLength = 0;
+static bool syslogCollecting = false;
+static IPAddress syslogAddress;
+static bool syslogAddressValid = false;
+static void resolveSyslogServer();
+
 class LogBuffer : public Print {
 public:
   static const size_t CAPACITY = 8192;  // must be a power of two
@@ -191,6 +209,7 @@ public:
   size_t write(const uint8_t* data, size_t len) override {
     Serial.write(data, len);
     store(data, len);
+    forward(data, len);
     return len;
   }
 
@@ -223,6 +242,38 @@ public:
   static int vprintfHook(const char* fmt, va_list args);
 
 private:
+  void forward(const uint8_t* data, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+      const char c = (char)data[i];
+      if (c == '\r') continue;
+      if (c == '\n') {
+        if (syslogCollecting && syslogLineLength && SYSLOG_ENABLED && SYSLOG_SERVER[0] != '\0' && WiFi.status() == WL_CONNECTED && syslogAddressValid) {
+          char timestamp[32] = "-";
+          if (isTimeValid()) {
+            time_t now = time(nullptr);
+            struct tm tmv;
+            if (gmtime_r(&now, &tmv)) strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+          }
+          char packet[512];
+          const int n = snprintf(packet, sizeof(packet), "<134>1 %s %s esp32-ip-kvm-switcher - - - %.*s", timestamp, HOSTNAME, (int)syslogLineLength, syslogLine);
+          if (n > 0) {
+            syslogUdp.beginPacket(syslogAddress, SYSLOG_PORT);
+            syslogUdp.write((const uint8_t*)packet, (size_t)n < sizeof(packet) ? (size_t)n : sizeof(packet) - 1);
+            syslogUdp.endPacket();
+          }
+        }
+        syslogLineLength = 0;
+        syslogCollecting = false;
+      } else if (syslogCollecting && syslogLineLength < sizeof(syslogLine) - 1) {
+        syslogLine[syslogLineLength++] = c;
+      } else if (!syslogCollecting && SYSLOG_ENABLED && SYSLOG_SERVER[0] != '\0' && WiFi.status() == WL_CONNECTED && syslogAddressValid) {
+        syslogLineLength = 0;
+        syslogCollecting = true;
+        syslogLine[syslogLineLength++] = c;
+      }
+    }
+  }
+
   void putChar(char c) {
     buf_[head_ & (CAPACITY - 1)] = c;
     head_++;
@@ -360,6 +411,11 @@ static bool isValidHostName(const char* text) {
   return text[0] != '.' && text[0] != '-' && text[length - 1] != '.' && text[length - 1] != '-';
 }
 
+static bool isValidSyslogHost(const char* text) {
+  IPAddress address;
+  return parseIPv4(text, address) || isValidHostName(text);
+}
+
 // POSIX TZ string: printable ASCII without spaces, quotes or backslashes
 static bool isValidTimezone(const char* text) {
   if (text == nullptr) return false;
@@ -391,6 +447,57 @@ static void setConfigDefaults() {
   snprintf(NTP_SERVER1, sizeof(NTP_SERVER1), "%s", DEFAULT_NTP_SERVER1);
   snprintf(NTP_SERVER2, sizeof(NTP_SERVER2), "%s", DEFAULT_NTP_SERVER2);
   snprintf(TZ_STRING, sizeof(TZ_STRING), "%s", DEFAULT_TIMEZONE);
+  SYSLOG_ENABLED = false;
+  SYSLOG_SERVER[0] = '\0';
+  SYSLOG_PORT = 514;
+  memcpy(RELAY_PINS, DEFAULT_RELAY_PINS, sizeof(RELAY_PINS));
+}
+
+static bool isValidRelayPin(int pin) {
+  if (pin < 0 || pin > 48 || pin == BOOT_BUTTON_PIN) return false;
+#if CONFIG_IDF_TARGET_ESP32C6
+  // GPIO 24-30 are reserved for flash on ESP32-C6.
+  if (pin >= 24 && pin <= 30) return false;
+#endif
+#if CONFIG_IDF_TARGET_ESP32S3
+  // GPIO 26-32 are used by flash/PSRAM on ESP32-S3 modules.
+  if (pin >= 26 && pin <= 32) return false;
+#endif
+  return true;
+}
+
+static bool validateRelayPins(const int pins[4], const char** message) {
+  for (int i = 0; i < NUM_CHANNELS; i++) {
+    if (!isValidRelayPin(pins[i])) {
+      if (message) *message = "Each relay GPIO must be available on this board and different from the BOOT button";
+      return false;
+    }
+    for (int j = 0; j < i; j++) {
+      if (pins[i] == pins[j]) {
+        if (message) *message = "Relay GPIO assignments must be unique";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+static int gpioFromBoardPin(int pin) {
+#if CONFIG_IDF_TARGET_ESP32C6
+  static const int boardPins[] = {0, 1, 2, 21, 22, 23}; // XIAO ESP32-C6 D0-D5
+  if (pin >= 0 && pin < (int)(sizeof(boardPins) / sizeof(boardPins[0]))) return boardPins[pin];
+#elif CONFIG_IDF_TARGET_ESP32S3
+  static const int boardPins[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 38}; // XIAO ESP32-S3 D0-D19
+  if (pin >= 0 && pin < (int)(sizeof(boardPins) / sizeof(boardPins[0]))) return boardPins[pin];
+#endif
+  return -1;
+}
+
+static int boardPinFromGpio(int gpio) {
+  for (int boardPin = 0; boardPin <= 19; boardPin++) {
+    if (gpioFromBoardPin(boardPin) == gpio) return boardPin;
+  }
+  return -1;
 }
 
 // Copies a JSON string into 'destination'. A missing key selects 'fallback'.
@@ -403,13 +510,13 @@ static bool readConfigString(char* destination, size_t capacity, JsonVariantCons
 
   const char* text = value.as<const char*>();
   if (text == nullptr) {
-    Log.printf("Config value must be a string: %s\n", key);
+    Log.printf("[ERROR] [CONFIG] Config value must be a string: %s\n", key);
     return false;
   }
 
   const size_t length = strlen(text);
   if (length >= capacity) {
-    Log.printf("Config value too long: %s (max %u bytes)\n", key, (unsigned)(capacity - 1));
+    Log.printf("[ERROR] [CONFIG] Config value too long: %s (max %u bytes)\n", key, (unsigned)(capacity - 1));
     return false;
   }
 
@@ -422,13 +529,13 @@ bool loadConfig() {
 
   // Format on failure so that settings can still be saved on a blank flash
   if (!LittleFS.begin(true)) {
-    Log.println("LittleFS mount failed");
+    Log.println("[ERROR] [CONFIG] LittleFS mount failed");
     return false;
   }
 
   File file = LittleFS.open("/config.json", "r");
   if (!file) {
-    Log.println("Config file not found");
+    Log.println("[WARN] [CONFIG] Config file not found");
     return false;
   }
 
@@ -436,7 +543,7 @@ bool loadConfig() {
   DeserializationError error = deserializeJson(doc, file);
   file.close();
   if (error) {
-    Log.println("JSON parse error");
+    Log.println("[ERROR] [CONFIG] JSON parse error");
     return false;
   }
 
@@ -460,13 +567,46 @@ bool loadConfig() {
   valid &= readConfigString(NTP_SERVER1, sizeof(NTP_SERVER1), doc["ntp_server1"], "ntp_server1", DEFAULT_NTP_SERVER1);
   valid &= readConfigString(NTP_SERVER2, sizeof(NTP_SERVER2), doc["ntp_server2"], "ntp_server2", DEFAULT_NTP_SERVER2);
   valid &= readConfigString(TZ_STRING, sizeof(TZ_STRING), doc["timezone"], "timezone", DEFAULT_TIMEZONE);
+  valid &= readConfigString(SYSLOG_SERVER, sizeof(SYSLOG_SERVER), doc["syslog_server"], "syslog_server", "");
+  JsonVariantConst syslogEnabled = doc["syslog_enabled"];
+  if (!syslogEnabled.isNull()) {
+    if (syslogEnabled.is<bool>()) SYSLOG_ENABLED = syslogEnabled.as<bool>();
+    else { Log.println("[ERROR] [CONFIG] Config value must be a boolean: syslog_enabled"); valid = false; }
+  }
+  JsonVariantConst syslogPort = doc["syslog_port"];
+  if (!syslogPort.isNull()) {
+    if (syslogPort.is<uint16_t>() && syslogPort.as<uint16_t>() > 0) SYSLOG_PORT = syslogPort.as<uint16_t>();
+    else { Log.println("[ERROR] [CONFIG] Invalid syslog_port"); valid = false; }
+  }
+
+  JsonVariantConst relayPinsValue = doc["relay_pins"];
+  JsonArrayConst relayPins;
+  if (relayPinsValue.is<JsonArrayConst>()) relayPins = relayPinsValue.as<JsonArrayConst>();
+  if (!relayPins.isNull()) {
+    if (relayPins.size() != NUM_CHANNELS) {
+      Log.println("[ERROR] [CONFIG] relay_pins must contain exactly four GPIO numbers");
+      valid = false;
+    } else {
+      int loadedPins[4];
+      for (int i = 0; i < NUM_CHANNELS; i++) {
+        if (!relayPins[i].is<int>()) { valid = false; break; }
+        loadedPins[i] = relayPins[i].as<int>();
+      }
+      const char* pinError = nullptr;
+      if (valid && !validateRelayPins(loadedPins, &pinError)) {
+        Log.printf("[ERROR] [CONFIG] Invalid relay_pins: %s\n", pinError);
+        valid = false;
+      }
+      if (valid) memcpy(RELAY_PINS, loadedPins, sizeof(RELAY_PINS));
+    }
+  }
 
   JsonVariantConst ntpEnabled = doc["ntp_enabled"];
   if (!ntpEnabled.isNull()) {
     if (ntpEnabled.is<bool>()) {
       NTP_ENABLED = ntpEnabled.as<bool>();
     } else {
-      Log.println("Config value must be a boolean: ntp_enabled");
+      Log.println("[ERROR] [CONFIG] Config value must be a boolean: ntp_enabled");
       valid = false;
     }
   }
@@ -474,12 +614,12 @@ bool loadConfig() {
 
   // Wi-Fi: an empty SSID simply means "not configured yet" (the setup AP is started)
   if (strlen(WIFI_SSID) > 32) {
-    Log.println("Wi-Fi SSID must be 32 bytes or less");
+    Log.println("[ERROR] [CONFIG] Wi-Fi SSID must be 32 bytes or less");
     return false;
   }
   const size_t passwordLength = strlen(WIFI_PASSWORD);
   if (passwordLength != 0 && passwordLength < 8) {
-    Log.println("Wi-Fi password must be 8 to 63 bytes (or empty for an open network)");
+    Log.println("[ERROR] [CONFIG] Wi-Fi password must be 8 to 63 bytes (or empty for an open network)");
     return false;
   }
 
@@ -489,7 +629,7 @@ bool loadConfig() {
   } else if (strcmp(ipMode, "dhcp") == 0) {
     IP_STATIC = false;
   } else {
-    Log.println("ip_mode must be \"dhcp\" or \"static\"");
+    Log.println("[ERROR] [CONFIG] ip_mode must be \"dhcp\" or \"static\"");
     return false;
   }
   if (strcmp(dnsMode, "manual") == 0) {
@@ -497,14 +637,14 @@ bool loadConfig() {
   } else if (strcmp(dnsMode, "auto") == 0) {
     DNS_MANUAL = false;
   } else {
-    Log.println("dns_mode must be \"auto\" or \"manual\"");
+    Log.println("[ERROR] [CONFIG] dns_mode must be \"auto\" or \"manual\"");
     return false;
   }
   if (IP_STATIC) {
     const char* message = validateStaticIp(IP_ADDR, IP_SUBNET, IP_GATEWAY);
     if (message == nullptr && !DNS_MANUAL) message = "A static IP address requires manual DNS servers";
     if (message != nullptr) {
-      Log.printf("Invalid network config: %s\n", message);
+      Log.printf("[ERROR] [CONFIG] Invalid network config: %s\n", message);
       return false;
     }
   }
@@ -512,28 +652,32 @@ bool loadConfig() {
     const char* message = validateDnsServer(IP_DNS1, true);
     if (message == nullptr) message = validateDnsServer(IP_DNS2, false);
     if (message != nullptr) {
-      Log.printf("Invalid DNS config: %s\n", message);
+      Log.printf("[ERROR] [CONFIG] Invalid DNS config: %s\n", message);
       return false;
     }
   }
 
   // NTP
   if (NTP_ENABLED && !isValidHostName(NTP_SERVER1)) {
-    Log.println("ntp_server1 is invalid");
+    Log.println("[ERROR] [CONFIG] ntp_server1 is invalid");
     return false;
   }
   if (NTP_SERVER2[0] != '\0' && !isValidHostName(NTP_SERVER2)) {
-    Log.println("ntp_server2 is invalid");
+    Log.println("[ERROR] [CONFIG] ntp_server2 is invalid");
     return false;
   }
   if (!isValidTimezone(TZ_STRING)) {
-    Log.println("timezone is invalid");
+    Log.println("[ERROR] [CONFIG] timezone is invalid");
+    return false;
+  }
+  if (SYSLOG_ENABLED && !isValidSyslogHost(SYSLOG_SERVER)) {
+    Log.println("[ERROR] [CONFIG] syslog_server is invalid");
     return false;
   }
 
-  Log.println("Config loaded");
-  Log.printf("HOSTNAME: %s\n", HOSTNAME);
-  Log.printf("MDNS_DOMAIN: %s\n", MDNS_DOMAIN);
+  Log.println("[INFO] [CONFIG] Configuration loaded");
+  Log.printf("[INFO] [CONFIG] Hostname: %s\n", HOSTNAME);
+  Log.printf("[INFO] [CONFIG] mDNS domain: %s\n", MDNS_DOMAIN);
   return true;
 }
 
@@ -557,16 +701,21 @@ bool saveConfig() {
   doc["ntp_server1"]   = NTP_SERVER1;
   doc["ntp_server2"]   = NTP_SERVER2;
   doc["timezone"]      = TZ_STRING;
+  doc["syslog_enabled"] = SYSLOG_ENABLED;
+  doc["syslog_server"]  = SYSLOG_SERVER;
+  doc["syslog_port"]    = SYSLOG_PORT;
+  JsonArray relayPins = doc["relay_pins"].to<JsonArray>();
+  for (int i = 0; i < NUM_CHANNELS; i++) relayPins.add(RELAY_PINS[i]);
 
   File file = LittleFS.open("/config.tmp", "w");
   if (!file) {
-    Log.println("Failed to open /config.tmp for writing");
+    Log.println("[ERROR] [CONFIG] Failed to open temporary file for writing");
     return false;
   }
   const size_t written = serializeJsonPretty(doc, file);
   file.close();
   if (written == 0) {
-    Log.println("Failed to write /config.tmp");
+    Log.println("[ERROR] [CONFIG] Failed to write temporary config file");
     LittleFS.remove("/config.tmp");
     return false;
   }
@@ -575,11 +724,11 @@ bool saveConfig() {
     // Some filesystems refuse to overwrite an existing file
     LittleFS.remove("/config.json");
     if (!LittleFS.rename("/config.tmp", "/config.json")) {
-      Log.println("Failed to replace /config.json");
+      Log.println("[ERROR] [CONFIG] Failed to replace config file");
       return false;
     }
   }
-  Log.println("Config saved");
+  Log.println("[INFO] [CONFIG] Configuration saved");
   return true;
 }
 
@@ -627,7 +776,7 @@ void pressButton(int channel) {
   if (channel < 1 || channel > NUM_CHANNELS) return;
   holdRelay(RELAY_PINS[channel - 1], PULSE_MS);
   currentChannel = channel;
-  Log.printf("Switched to input %d\n", channel);
+  Log.printf("[INFO] [INPUT] Switched to input %d\n", channel);
 }
 
 // =====================
@@ -636,23 +785,23 @@ void pressButton(int channel) {
 
 // PC1 long press (3 s): toggle EDID ON/OFF
 void edidToggle() {
-  Log.println("EDID toggle started (PC1, 3 s)");
+  Log.println("[INFO] [EDID] Toggle started (PC1, 3 s)");
   holdRelay(RELAY_PINS[0], EDID_TOGGLE_MS);
-  Log.println("EDID toggle done");
+  Log.println("[INFO] [EDID] Toggle complete");
 }
 
 // PC1 long press (10 s): restore factory defaults
 void factoryReset() {
-  Log.println("Factory reset started (PC1, 10 s)");
+  Log.println("[INFO] [EDID] Factory reset started (PC1, 10 s)");
   holdRelay(RELAY_PINS[0], FACTORY_RESET_MS);
-  Log.println("Factory reset done");
+  Log.println("[INFO] [EDID] Factory reset complete");
 }
 
 // PC2 long press (3 s): reset (reload) EDID
 void edidRefresh() {
-  Log.println("EDID refresh started (PC2, 3 s)");
+  Log.println("[INFO] [EDID] Refresh started (PC2, 3 s)");
   holdRelay(RELAY_PINS[1], EDID_REFRESH_MS);
-  Log.println("EDID refresh done");
+  Log.println("[INFO] [EDID] Refresh complete");
 }
 
 // =====================
@@ -662,7 +811,7 @@ void edidRefresh() {
 // the button for BOOT_RESET_HOLD_MS within BOOT_RESET_WINDOW_MS after boot.
 // =====================
 static void resetSettingsAndRestart() {
-  Log.println("BOOT button held: resetting settings to defaults");
+  Log.println("[INFO] [BUTTON] BOOT held: resetting settings to defaults");
 
   bool ok = true;
   if (LittleFS.exists("/config.json")) ok &= LittleFS.remove("/config.json");
@@ -670,11 +819,11 @@ static void resetSettingsAndRestart() {
 
   if (!ok) {
     // Fall back to wiping the whole file system
-    Log.println("Failed to delete the config file. Formatting LittleFS...");
+    Log.println("[WARN] [BUTTON] Failed to delete config file; formatting LittleFS");
     LittleFS.format();
   }
 
-  Log.println("Settings reset. Restarting the device...");
+  Log.println("[INFO] [BUTTON] Settings reset; restarting device");
   delay(200);
   ESP.restart();
 }
@@ -695,7 +844,7 @@ static void pollBootButton() {
     if (BOOT_RESET_WINDOW_MS != 0 && now > BOOT_RESET_WINDOW_MS) return;
     pressed = true;
     pressedSinceMs = now;
-    Log.printf("BOOT button pressed: keep holding for %lu s to reset the settings\n", BOOT_RESET_HOLD_MS / 1000UL);
+    Log.printf("[INFO] [BUTTON] BOOT pressed; hold for %lu s to reset settings\n", BOOT_RESET_HOLD_MS / 1000UL);
     return;
   }
 
@@ -712,19 +861,20 @@ static void pollBootButton() {
 void onWiFiEvent(WiFiEvent_t event) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-      Log.println("[WiFiEvent] Disconnect event detected");
+      Log.println("[WARN] [WIFI] Station disconnected");
       wifiDisconnectedEvent = true;
       break;
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-      Log.println("[WiFiEvent] Got IP address");
+      Log.println("[INFO] [WIFI] Station received an IP address");
+      resolveSyslogServer();
       wifiDisconnectedEvent = false;
       dnsReapplyNeeded = true;  // handled in loop() to keep this handler short
       break;
     case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
-      Log.println("[WiFiEvent] Setup AP: client connected");
+      Log.println("[INFO] [SETUP_AP] Client connected");
       break;
     case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED:
-      Log.println("[WiFiEvent] Setup AP: client disconnected");
+      Log.println("[INFO] [SETUP_AP] Client disconnected");
       break;
     default:
       break;
@@ -744,7 +894,7 @@ static void ensureManualDns() {
   if (!parseIPv4(IP_DNS2, dns2)) dns2 = IPAddress();
   if (WiFi.dnsIP(0) == dns1 && (ipToU32(dns2) == 0 || WiFi.dnsIP(1) == dns2)) return;
   WiFi.setDNS(dns1, dns2);
-  Log.printf("Manual DNS applied: %s%s%s\n", IP_DNS1, IP_DNS2[0] ? ", " : "", IP_DNS2);
+  Log.printf("[INFO] [DNS] Manual DNS applied: %s%s%s\n", IP_DNS1, IP_DNS2[0] ? ", " : "", IP_DNS2);
 }
 
 // =====================
@@ -767,25 +917,22 @@ bool connectWiFi() {
     parseIPv4(IP_DNS1, dns1);
     if (!parseIPv4(IP_DNS2, dns2)) dns2 = IPAddress();
     if (!WiFi.config(ip, gateway, subnet, dns1, dns2)) {
-      Log.println("Static IP configuration failed");
+      Log.println("[ERROR] [WIFI] Static IP configuration failed");
     }
   }
 
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Log.printf("Connecting to Wi-Fi (%s)", WIFI_SSID);
+  Log.printf("[INFO] [WIFI] Connecting to Wi-Fi (SSID: %s)", WIFI_SSID);
 
   int retry = 0;
   while (WiFi.status() != WL_CONNECTED && retry < 20) {
-    Log.print('.');
     server.handleClient();  // keep serving the Web UI while connecting
     pollBootButton();       // keep watching the BOOT button as well
     delay(500);
     retry++;
   }
-  Log.println();
-
   if (WiFi.status() != WL_CONNECTED) {
-    Log.println("Wi-Fi connection failed");
+    Log.println("[ERROR] [WIFI] Connection failed");
     return false;
   }
 
@@ -794,7 +941,7 @@ bool connectWiFi() {
 
   wifiDisconnectedEvent = false;
   ensureManualDns();
-  Log.printf("Access page: http://%s/\n", WiFi.localIP().toString().c_str());
+  Log.printf("[INFO] [WIFI] Connected; access page: http://%s/\n", WiFi.localIP().toString().c_str());
   return true;
 }
 
@@ -814,18 +961,18 @@ void startSetupAP() {
 
   WiFi.mode(WIFI_AP_STA);  // AP + STA so that the network scan keeps working
   if (!WiFi.softAP(setupApSsid, SETUP_AP_PASSWORD)) {
-    Log.println("Failed to start the setup AP");
+    Log.println("[ERROR] [SETUP_AP] Failed to start access point");
     return;
   }
   setupApActive = true;
-  Log.printf("Setup AP started: SSID=%s, URL=http://%s/\n", setupApSsid, WiFi.softAPIP().toString().c_str());
+  Log.printf("[INFO] [SETUP_AP] Started: SSID=%s, URL=http://%s/\n", setupApSsid, WiFi.softAPIP().toString().c_str());
 }
 
 void stopSetupAP() {
   if (!setupApActive) return;
   WiFi.softAPdisconnect(true);
   setupApActive = false;
-  Log.println("Setup AP stopped");
+  Log.println("[INFO] [SETUP_AP] Stopped");
 }
 
 // =====================
@@ -834,9 +981,9 @@ void stopSetupAP() {
 void startMDNS() {
   MDNS.end();
   if (MDNS.begin(HOSTNAME)) {
-    Log.printf("mDNS started: http://%s.%s/\n", HOSTNAME, MDNS_DOMAIN);
+    Log.printf("[INFO] [MDNS] Started: http://%s.%s/\n", HOSTNAME, MDNS_DOMAIN);
   } else {
-    Log.println("mDNS start failed");
+    Log.println("[ERROR] [MDNS] Start failed");
   }
 }
 
@@ -856,16 +1003,23 @@ static void applyTimezone() {
   tzset();
 }
 
+static void resolveSyslogServer() {
+  syslogAddressValid = false;
+  if (!SYSLOG_ENABLED || SYSLOG_SERVER[0] == '\0' || WiFi.status() != WL_CONNECTED) return;
+  syslogAddressValid = parseIPv4(SYSLOG_SERVER, syslogAddress) || WiFi.hostByName(SYSLOG_SERVER, syslogAddress);
+  if (!syslogAddressValid) Log.printf("[ERROR] [SYSLOG] Server lookup failed: %s\n", SYSLOG_SERVER);
+}
+
 // (Re)starts SNTP. Calling it again also triggers an immediate resynchronization.
 // The server name buffers are global because lwIP keeps pointers to them.
 static void applyNtp() {
   applyTimezone();
   if (NTP_ENABLED) {
     configTzTime(TZ_STRING, NTP_SERVER1, NTP_SERVER2[0] ? NTP_SERVER2 : nullptr);
-    Log.printf("NTP started: %s%s%s (TZ=%s)\n", NTP_SERVER1, NTP_SERVER2[0] ? ", " : "", NTP_SERVER2, TZ_STRING);
+    Log.printf("[INFO] [NTP] Started: %s%s%s (TZ=%s)\n", NTP_SERVER1, NTP_SERVER2[0] ? ", " : "", NTP_SERVER2, TZ_STRING);
   } else {
     if (esp_sntp_enabled()) esp_sntp_stop();
-    Log.println("NTP disabled");
+    Log.println("[INFO] [NTP] Disabled");
   }
 }
 
@@ -906,14 +1060,16 @@ const char HTML_PAGE[] PROGMEM = R"rawhtml(
 </style>
 </head>
 <body>
-<header class="page-header"><div class="header-inner"><h1 class="title">ESP32 KVM Switch</h1><div class="firmware-version">FW <span id="firmware-version">Loading</span></div></div></header>
+<header class="page-header"><div class="header-inner"><h1 class="title">ESP32 KVM Switch</h1><div class="firmware-version">Version <span id="firmware-version">Loading</span></div></div></header>
 <main class="container">
   <div class="tabs" role="tablist" aria-label="Admin panel sections">
     <button class="tab" id="tab-control" type="button" role="tab" aria-selected="true" aria-controls="panel-control" tabindex="0">Control</button>
     <button class="tab" id="tab-device" type="button" role="tab" aria-selected="false" aria-controls="panel-device" tabindex="-1">Device</button>
+    <button class="tab" id="tab-gpio" type="button" role="tab" aria-selected="false" aria-controls="panel-gpio" tabindex="-1">GPIO</button>
     <button class="tab" id="tab-network" type="button" role="tab" aria-selected="false" aria-controls="panel-network" tabindex="-1">Network</button>
     <button class="tab" id="tab-time" type="button" role="tab" aria-selected="false" aria-controls="panel-time" tabindex="-1">Time</button>
     <button class="tab" id="tab-account" type="button" role="tab" aria-selected="false" aria-controls="panel-account" tabindex="-1">Account</button>
+    <button class="tab" id="tab-logging" type="button" role="tab" aria-selected="false" aria-controls="panel-logging" tabindex="-1">Logging</button>
     <button class="tab" id="tab-log" type="button" role="tab" aria-selected="false" aria-controls="panel-log" tabindex="-1">Console Log</button>
     <button class="tab" id="tab-ota" type="button" role="tab" aria-selected="false" aria-controls="panel-ota" tabindex="-1">Firmware Update</button>
   </div>
@@ -947,7 +1103,8 @@ const char HTML_PAGE[] PROGMEM = R"rawhtml(
     <tr><th scope="row">LittleFS</th><td id="device-filesystem">Checking</td></tr>
     <tr><th scope="row">Current Input</th><td id="current-label">Unknown</td></tr>
     <tr><th scope="row">Current Time</th><td id="device-time">Checking</td></tr>
-    <tr><th scope="row">Firmware Build</th><td id="device-firmware-version">Loading</td></tr>
+    <tr><th scope="row">Uptime</th><td id="device-uptime">Checking</td></tr>
+    <tr><th scope="row">Firmware Version (Build Number)</th><td id="device-firmware-version">Loading</td></tr>
   </tbody></table>
   </section>
   <section id="panel-network" role="tabpanel" aria-labelledby="tab-network" tabindex="0" hidden>
@@ -1059,6 +1216,33 @@ const char HTML_PAGE[] PROGMEM = R"rawhtml(
     <div class="form-status" id="account-msg" role="status" aria-live="polite"></div>
   </form>
   </section>
+  <section id="panel-logging" role="tabpanel" aria-labelledby="tab-logging" tabindex="0" hidden>
+  <h2>Syslog Forwarding</h2>
+  <p>Send device log lines to a Syslog server over UDP using RFC 5424 format.</p>
+  <form id="syslog-form" autocomplete="off">
+    <table class="status-table form-table"><tbody>
+      <tr><th scope="row">Forwarding</th><td><label class="choice"><input type="checkbox" id="syslog-enabled"> Send logs to a Syslog server</label></td></tr>
+      <tr><th scope="row"><label for="syslog-server">Server</label></th><td><input id="syslog-server" type="text" maxlength="63" placeholder="syslog.example.com" autocomplete="off" spellcheck="false" autocapitalize="off"></td></tr>
+      <tr><th scope="row"><label for="syslog-port">UDP Port</label></th><td><input id="syslog-port" type="number" min="1" max="65535" value="514"></td></tr>
+    </tbody></table>
+    <button class="edid-btn save-btn" id="syslog-submit" type="submit">Save</button>
+    <div class="form-status" id="syslog-msg" role="status" aria-live="polite"></div>
+  </form>
+  </section>
+  <section id="panel-gpio" role="tabpanel" aria-labelledby="tab-gpio" tabindex="0" hidden>
+  <h2>Relay Pin Assignments</h2>
+  <p>Select the board pin (D number) connected to each input button. Pins must be unique and available on this board. Changes take effect after restart.</p>
+  <form id="gpio-form" autocomplete="off">
+    <table class="status-table form-table"><tbody>
+      <tr><th scope="row"><label for="gpio-ch1">Input 1</label></th><td><select id="gpio-ch1" required></select></td></tr>
+      <tr><th scope="row"><label for="gpio-ch2">Input 2</label></th><td><select id="gpio-ch2" required></select></td></tr>
+      <tr><th scope="row"><label for="gpio-ch3">Input 3</label></th><td><select id="gpio-ch3" required></select></td></tr>
+      <tr><th scope="row"><label for="gpio-ch4">Input 4</label></th><td><select id="gpio-ch4" required></select></td></tr>
+    </tbody></table>
+    <button class="edid-btn save-btn" id="gpio-submit" type="submit">Save and Restart</button>
+    <div class="form-status" id="gpio-msg" role="status" aria-live="polite"></div>
+  </form>
+  </section>
   <section id="panel-log" role="tabpanel" aria-labelledby="tab-log" tabindex="0" hidden>
   <h2>Console Log</h2>
   <p>Shows the most recent console output of the device (about 8 KiB). Older output is discarded automatically. Each line starts with the local time (shown as dashes until the clock is set by NTP) followed by the uptime in seconds.</p>
@@ -1074,7 +1258,7 @@ const char HTML_PAGE[] PROGMEM = R"rawhtml(
   <section id="panel-ota" role="tabpanel" aria-labelledby="tab-ota" tabindex="0" hidden>
   <h2>Firmware Info</h2>
   <table class="status-table"><tbody>
-    <tr><th scope="row">Build Number</th><td id="ota-firmware-version">Loading</td></tr>
+    <tr><th scope="row">Firmware Version (Build Number)</th><td id="ota-firmware-version">Loading</td></tr>
     <tr><th scope="row">Running Partition</th><td id="ota-running-partition">Loading</td></tr>
   </tbody></table>
   <h2>Firmware Update</h2>
@@ -1139,9 +1323,12 @@ async function fetchStatus() {
     const device = await deviceResponse.json();
     updateUI(input.channel);
     const version = device.version || 'Unknown';
-    document.getElementById('firmware-version').textContent = version;
-    document.getElementById('device-firmware-version').textContent = version;
-    document.getElementById('ota-firmware-version').textContent = version;
+    const buildNumber = device.buildNumber || 'Unknown';
+    const firmwareVersion = `${version} (Build ${buildNumber})`;
+    document.getElementById('device-uptime').textContent = formatDuration(device.uptime);
+    document.getElementById('firmware-version').textContent = firmwareVersion;
+    document.getElementById('device-firmware-version').textContent = firmwareVersion;
+    document.getElementById('ota-firmware-version').textContent = firmwareVersion;
     document.getElementById('device-chip').textContent = `${device.chip} (Rev ${device.revision}, ${device.cores} cores)`;
     document.getElementById('device-cpu').textContent = `${device.cpuMHz} MHz`;
     document.getElementById('device-ram-total').textContent = formatBytes(device.ramTotal);
@@ -1164,6 +1351,17 @@ function formatBytes(value) {
   if (bytes >= 1048576) return (bytes / 1048576).toFixed(2) + ' MiB';
   if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KiB';
   return bytes + ' B';
+}
+
+function formatDuration(value) {
+  let seconds = Math.max(0, Math.floor(Number(value) || 0));
+  const days = Math.floor(seconds / 86400);
+  seconds %= 86400;
+  const hours = Math.floor(seconds / 3600);
+  seconds %= 3600;
+  const minutes = Math.floor(seconds / 60);
+  seconds %= 60;
+  return `${days}d ${hours}h ${minutes}m ${seconds}s`;
 }
 
 async function triggerEdid(op) {
@@ -1361,7 +1559,44 @@ function onTabShown(id) {
   else if (id === 'tab-network') loadNetwork();
   else if (id === 'tab-time') loadNtp();
   else if (id === 'tab-account') loadAccount();
+  else if (id === 'tab-logging') loadSyslog();
+  else if (id === 'tab-gpio') loadGpio();
 }
+
+async function loadGpio() {
+  try {
+    const data = await apiGet('/api/gpio');
+    const options = data.board_pins || [];
+    [1, 2, 3, 4].forEach(i => {
+      const select = byId('gpio-ch' + i);
+      select.textContent = '';
+      options.forEach(pin => {
+        const option = document.createElement('option');
+        option.value = pin.gpio;
+        option.textContent = pin.name + ' (GPIO' + pin.gpio + ')';
+        select.appendChild(option);
+      });
+    });
+    data.relay_pins.forEach((gpio, i) => {
+      const boardPin = options.find(pin => pin.gpio === gpio);
+      if (boardPin) byId('gpio-ch' + (i + 1)).value = gpio;
+    });
+  } catch (e) { setStatus('gpio-msg', 'Could not load GPIO settings: ' + e.message, true); }
+}
+
+byId('gpio-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const pins = [1, 2, 3, 4].map(i => Number(byId('gpio-ch' + i).value));
+  if (pins.some(pin => !Number.isInteger(pin) || pin < 0) || new Set(pins).size !== 4) {
+    setStatus('gpio-msg', 'Select four different board pins.', true); return;
+  }
+  const button = byId('gpio-submit'); button.disabled = true;
+  try {
+    const result = await apiPost('/api/gpio', { relay_pins: pins });
+    setStatus('gpio-msg', result.message || 'GPIO settings saved. Restarting...');
+    waitForRestart('gpio-msg', 'GPIO settings saved.');
+  } catch (e) { setStatus('gpio-msg', e.message, true); button.disabled = false; }
+});
 
 // ---- Network ----
 let lastNet = null;
@@ -1740,6 +1975,32 @@ byId('ntp-sync').addEventListener('click', async () => {
 });
 
 // ---- Account ----
+let syslogFormFilled = false;
+async function loadSyslog() {
+  try {
+    const cfg = await apiGet('/api/syslog');
+    if (syslogFormFilled) return;
+    byId('syslog-enabled').checked = cfg.enabled;
+    byId('syslog-server').value = cfg.server || '';
+    byId('syslog-port').value = cfg.port || 514;
+    syslogFormFilled = true;
+  } catch (e) { /* keep the last values */ }
+}
+byId('syslog-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const body = { enabled: byId('syslog-enabled').checked, server: byId('syslog-server').value.trim(), port: Number(byId('syslog-port').value) };
+  byId('syslog-submit').disabled = true;
+  setStatus('syslog-msg', 'Saving...');
+  try {
+    const data = await apiPost('/api/syslog', body);
+    setStatus('syslog-msg', data.message || 'Saved.');
+    syslogFormFilled = false;
+    loadSyslog();
+  } catch (e) { setStatus('syslog-msg', e.message, true); }
+  finally { byId('syslog-submit').disabled = false; }
+});
+
+// ---- Account ----
 let accountFilled = false;
 
 async function loadAccount() {
@@ -1785,6 +2046,7 @@ setInterval(() => {
   if (document.hidden) return;
   if (isTabSelected('tab-network')) loadNetwork();
   if (isTabSelected('tab-time')) loadNtp();
+  if (isTabSelected('tab-logging')) loadSyslog();
 }, 5000);
 
 const otaForm = document.getElementById('ota-form');
@@ -1901,8 +2163,8 @@ void handleGetDevice() {
 
   char json[768];
   snprintf(json, sizeof(json),
-    "{\"version\":\"%s\",\"chip\":\"%s\",\"revision\":%u,\"cores\":%u,\"cpuMHz\":%u,\"ramTotal\":%u,\"ramFree\":%u,\"ramMinFree\":%u,\"psramTotal\":%u,\"psramFree\":%u,\"flashTotal\":%u,\"appLabel\":\"%s\",\"appSize\":%u,\"appFree\":%u,\"fsTotal\":%u,\"fsUsed\":%u,\"time\":\"%s\"}",
-    BUILD_NUMBER, ESP.getChipModel(), ESP.getChipRevision(), ESP.getChipCores(), ESP.getCpuFreqMHz(),
+    "{\"version\":\"%s\",\"buildNumber\":\"%s\",\"uptime\":%lu,\"chip\":\"%s\",\"revision\":%u,\"cores\":%u,\"cpuMHz\":%u,\"ramTotal\":%u,\"ramFree\":%u,\"ramMinFree\":%u,\"psramTotal\":%u,\"psramFree\":%u,\"flashTotal\":%u,\"appLabel\":\"%s\",\"appSize\":%u,\"appFree\":%u,\"fsTotal\":%u,\"fsUsed\":%u,\"time\":\"%s\"}",
+    FIRMWARE_VERSION, BUILD_NUMBER, (unsigned long)(millis() / 1000UL), ESP.getChipModel(), ESP.getChipRevision(), ESP.getChipCores(), ESP.getCpuFreqMHz(),
     ESP.getHeapSize(), ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getPsramSize(), ESP.getFreePsram(),
     ESP.getFlashChipSize(), app ? app->label : "unknown", ESP.getSketchSize(), ESP.getFreeSketchSpace(),
     LittleFS.totalBytes(), LittleFS.usedBytes(), timeText);
@@ -2017,6 +2279,95 @@ void handleGetNetwork() {
   sendJson(200, doc);
 }
 
+void handleGetSyslog() {
+  if (!checkAuth()) return;
+  JsonDocument doc;
+  doc["enabled"] = SYSLOG_ENABLED;
+  doc["server"] = SYSLOG_SERVER;
+  doc["port"] = SYSLOG_PORT;
+  sendJson(200, doc);
+}
+
+void handleGetGpio() {
+  if (!checkAuth()) return;
+  JsonDocument doc;
+  JsonArray pins = doc["relay_pins"].to<JsonArray>();
+  for (int i = 0; i < NUM_CHANNELS; i++) pins.add(RELAY_PINS[i]);
+  doc["boot_button_pin"] = BOOT_BUTTON_PIN;
+  JsonArray boardPins = doc["board_pins"].to<JsonArray>();
+  for (int i = 0; i <= 19; i++) {
+    const int gpio = gpioFromBoardPin(i);
+    if (gpio < 0 || !isValidRelayPin(gpio)) continue;
+    JsonObject pin = boardPins.add<JsonObject>();
+    pin["name"] = String("D") + String(i);
+    pin["gpio"] = gpio;
+  }
+  sendJson(200, doc);
+}
+
+void handlePostGpio() {
+  if (!checkAuth()) return;
+  JsonDocument doc;
+  if (!parseJsonBody(doc)) return;
+  JsonArrayConst requested = doc["relay_pins"].as<JsonArrayConst>();
+  if (requested.isNull() || requested.size() != NUM_CHANNELS) {
+    sendError(400, "Provide exactly four relay GPIO numbers"); return;
+  }
+  int newPins[4];
+  for (int i = 0; i < NUM_CHANNELS; i++) {
+    if (!requested[i].is<int>()) { sendError(400, "GPIO assignments must be integers"); return; }
+    newPins[i] = requested[i].as<int>();
+  }
+  const char* problem = nullptr;
+  if (!validateRelayPins(newPins, &problem)) { sendError(400, problem); return; }
+
+  int oldPins[4];
+  memcpy(oldPins, RELAY_PINS, sizeof(oldPins));
+  memcpy(RELAY_PINS, newPins, sizeof(RELAY_PINS));
+  if (!saveConfig()) {
+    memcpy(RELAY_PINS, oldPins, sizeof(RELAY_PINS));
+    sendError(500, "Failed to save the settings"); return;
+  }
+  Log.println("[INFO] [CONFIG] Relay GPIO assignments saved; restarting");
+  JsonDocument response;
+  response["status"] = "ok";
+  response["message"] = "GPIO settings saved. The device is restarting.";
+  sendJson(200, response);
+  scheduleRestart(1000);
+}
+
+void handlePostSyslog() {
+  if (!checkAuth()) return;
+  JsonDocument doc;
+  if (!parseJsonBody(doc)) return;
+  const bool enabled = doc["enabled"] | false;
+  const char* serverName = doc["server"] | "";
+  const uint32_t port = doc["port"] | 514;
+  if (strlen(serverName) >= sizeof(SYSLOG_SERVER) || (enabled && !isValidSyslogHost(serverName))) {
+    sendError(400, "Enter a valid Syslog server name or IPv4 address"); return;
+  }
+  if (port == 0 || port > 65535) { sendError(400, "UDP port must be between 1 and 65535"); return; }
+  const bool oldEnabled = SYSLOG_ENABLED;
+  char oldServer[sizeof(SYSLOG_SERVER)];
+  memcpy(oldServer, SYSLOG_SERVER, sizeof(oldServer));
+  const uint16_t oldPort = SYSLOG_PORT;
+  SYSLOG_ENABLED = enabled;
+  snprintf(SYSLOG_SERVER, sizeof(SYSLOG_SERVER), "%s", serverName);
+  SYSLOG_PORT = (uint16_t)port;
+  syslogAddressValid = false;
+  if (SYSLOG_ENABLED) resolveSyslogServer();
+  if (!saveConfig()) {
+    SYSLOG_ENABLED = oldEnabled; memcpy(SYSLOG_SERVER, oldServer, sizeof(oldServer)); SYSLOG_PORT = oldPort;
+    syslogAddressValid = false;
+    if (SYSLOG_ENABLED) resolveSyslogServer();
+    sendError(500, "Failed to save the settings"); return;
+  }
+  syslogLineLength = 0;
+  syslogCollecting = false;
+  Log.printf("[INFO] [SYSLOG] Forwarding %s (%s:%u/UDP)\n", enabled ? "enabled" : "disabled", SYSLOG_SERVER, SYSLOG_PORT);
+  JsonDocument res; res["status"] = "ok"; res["message"] = "Syslog settings saved."; sendJson(200, res);
+}
+
 // ---------------------
 // Network: Wi-Fi scan (asynchronous)
 //   GET /api/wifi/scan?start=1 : start a new scan
@@ -2114,7 +2465,7 @@ void handlePostWifi() {
     sendError(500, "Failed to save the settings");
     return;
   }
-  Log.printf("Wi-Fi settings saved (SSID: %s). Restarting...\n", WIFI_SSID);
+  Log.printf("[INFO] [WIFI] Settings saved (SSID: %s); restarting\n", WIFI_SSID);
 
   char message[200];
   snprintf(message, sizeof(message),
@@ -2198,7 +2549,7 @@ void handlePostIp() {
     sendError(500, "Failed to save the settings");
     return;
   }
-  Log.printf("IP settings saved (%s, DNS %s). Restarting...\n", useStatic ? "static" : "DHCP", useManualDns ? "manual" : "auto");
+  Log.printf("[INFO] [NETWORK] IP settings saved (%s, DNS %s); restarting\n", useStatic ? "static" : "DHCP", useManualDns ? "manual" : "auto");
 
   char message[200];
   if (useStatic) {
@@ -2316,7 +2667,7 @@ void handleNtpSync() {
     sendError(409, "Wi-Fi is not connected");
     return;
   }
-  Log.println("NTP synchronization requested from the Web UI");
+  Log.println("[INFO] [NTP] Synchronization requested from Web UI");
   applyNtp();  // restarting SNTP triggers a new request
   server.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"NTP synchronization requested\"}");
 }
@@ -2395,7 +2746,7 @@ void handlePostAccount() {
     sendError(500, "Failed to save the settings");
     return;
   }
-  Log.println(isAuthEnabled() ? "Web UI account updated" : "Web UI authentication disabled");
+  Log.println(isAuthEnabled() ? "[INFO] [AUTH] Web UI account updated" : "[WARN] [AUTH] Web UI authentication disabled");
 
   JsonDocument res;
   res["status"]  = "ok";
@@ -2419,7 +2770,7 @@ void handleOtaUpload() {
     otaRestartPending = false;
     if (!upload.filename.endsWith(".bin")) {
       otaUploadFailed = true;
-      Log.println("OTA rejected: firmware filename must end in .bin");
+      Log.println("[ERROR] [OTA] Rejected: firmware filename must end in .bin");
       return;
     }
     if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
@@ -2427,7 +2778,7 @@ void handleOtaUpload() {
       Update.printError(Log);
       return;
     }
-    Log.printf("OTA upload started: %s\n", upload.filename.c_str());
+    Log.printf("[INFO] [OTA] Upload started: %s\n", upload.filename.c_str());
   } else if (upload.status == UPLOAD_FILE_WRITE && otaUploadAuthorized && !otaUploadFailed) {
     if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
       otaUploadFailed = true;
@@ -2438,13 +2789,13 @@ void handleOtaUpload() {
       otaUploadFailed = true;
       Update.printError(Log);
     } else {
-      Log.printf("OTA upload complete: %u bytes\n", upload.totalSize);
+      Log.printf("[INFO] [OTA] Upload complete: %u bytes\n", upload.totalSize);
       otaRestartPending = true;
     }
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
     Update.abort();
     otaUploadFailed = true;
-    Log.println("OTA upload aborted");
+    Log.println("[WARN] [OTA] Upload aborted");
   }
 }
 
@@ -2481,7 +2832,7 @@ void setup() {
   // Load the settings file (missing keys use defaults)
   configLoaded = loadConfig();
   if (!configLoaded) {
-    Log.println("Settings are missing or invalid. Defaults are used and the setup AP will be started.");
+    Log.println("[WARN] [STARTUP] Settings missing or invalid; defaults will be used");
   }
   applyTimezone();  // set the time zone early so that log timestamps use local time
 
@@ -2505,6 +2856,10 @@ void setup() {
   server.on("/api/edid/refresh",  HTTP_POST, handleEdidRefresh);
   server.on("/api/edid/factory",  HTTP_POST, handleFactoryReset);
   server.on("/api/network",       HTTP_GET,  handleGetNetwork);
+  server.on("/api/syslog",        HTTP_GET,  handleGetSyslog);
+  server.on("/api/syslog",        HTTP_POST, handlePostSyslog);
+  server.on("/api/gpio",          HTTP_GET,  handleGetGpio);
+  server.on("/api/gpio",          HTTP_POST, handlePostGpio);
   server.on("/api/wifi/scan",     HTTP_GET,  handleGetWifiScan);
   server.on("/api/wifi",          HTTP_POST, handlePostWifi);
   server.on("/api/ip",            HTTP_POST, handlePostIp);
@@ -2521,18 +2876,18 @@ void setup() {
     if (connectWiFi()) {
       startMDNS();
     } else {
-      Log.println("Starting the setup AP so that the Wi-Fi settings can be corrected");
+      Log.println("[WARN] [STARTUP] Starting setup AP so Wi-Fi settings can be corrected");
       startSetupAP();
     }
   } else {
-    Log.println("Wi-Fi is not configured. Starting the setup AP");
+    Log.println("[WARN] [STARTUP] Wi-Fi is not configured; starting setup AP");
     startSetupAP();
   }
 
   applyNtp();  // start SNTP (after the network stack has been initialized by WiFi.mode())
 
   server.begin();
-  Log.println("Web server started");
+  Log.println("[INFO] [WEB] Server started");
 }
 
 // =====================
@@ -2576,19 +2931,20 @@ static void superviseWiFi(unsigned long now) {
       lastReconnectAttemptMs = now;
       wifiDisconnectedEvent = false;
 
-      Log.println("Wi-Fi disconnect detected, reconnecting...");
+      Log.println("[WARN] [WIFI] Disconnection detected; reconnecting");
       if (connectWiFi()) {
         startMDNS();  // restart mDNS as well
-        Log.println("Reconnected");
+        Log.println("[INFO] [WIFI] Reconnected");
+        resolveSyslogServer();
       } else {
-        Log.println("Reconnect failed, continuing until next retry");
+        Log.println("[ERROR] [WIFI] Reconnect failed; retry scheduled");
       }
     }
   }
 
   // Offer the setup AP when the connection stays down for a long time
   if (!setupApActive && staDownTracking && now - staDownSinceMs > AP_FALLBACK_AFTER_MS) {
-    Log.println("Wi-Fi has been down for a long time. Starting the setup AP");
+    Log.println("[WARN] [WIFI] Connection unavailable; starting setup AP fallback");
     startSetupAP();
   }
 
@@ -2607,14 +2963,14 @@ void loop() {
   pollBootButton();
 
   if (restartPending && (long)(now - restartAtMs) >= 0) {
-    Log.println("Restarting the device...");
+    Log.println("[INFO] [SYSTEM] Restarting device");
     delay(50);
     ESP.restart();
   }
 
   if (ntpSyncLogPending) {
     ntpSyncLogPending = false;
-    Log.println("NTP: time synchronized");
+    Log.println("[INFO] [NTP] Time synchronized");
   }
 
   if (staEnabled()) {

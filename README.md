@@ -21,9 +21,11 @@ LAN 経由で切り替え可能な KVM スイッチは高価なため、市販�
   - [5. 起動確認](#5-起動確認)
   - [6. 管理画面へのアクセス](#6-管理画面へのアクセス)
 - [管理画面の設定機能](#管理画面の設定機能)
+  - [GPIO (リレー出力)](#gpio-リレー出力)
   - [Network (Wi-Fi・IP アドレス・DNS)](#network-wi-fiip-アドレスdns)
   - [Time (NTP・タイムゾーン)](#time-ntpタイムゾーン)
   - [Account (管理画面アカウント)](#account-管理画面アカウント)
+  - [Logging (Syslog 転送)](#logging-syslog-転送)
   - [Console Log](#console-log)
 - [設定の初期化 (BOOT ボタン)](#設定の初期化-boot-ボタン)
 - [API](#api)
@@ -115,10 +117,10 @@ sequenceDiagram
 | パス                                                | 内容                                           |
 | ------------------------------------------------- | -------------------------------------------- |
 | `esp32-ip-kvm-switcher/esp32-ip-kvm-switcher.cpp` | ファームウェア本体 (Web サーバー・リレー制御・Wi-Fi/SoftAP/mDNS/NTP 管理・OTA) |
-| `esp32-ip-kvm-switcher/data.sample/config.json`   | 設定ファイルのサンプル (`data` にリネームして使用)               |
 | `platformio.ini`                                  | PlatformIO のビルド設定 (Seeed XIAO ESP32C6)       |
 | `partitions.csv`                                  | パーティション定義 (OTA 用に app0 / app1 の 2 面構成)       |
 | `scripts/`                                        | ビルド番号の埋め込み、mklittlefs の指定                    |
+| `CHANGELOG.md`                                    | ファームウェアのバージョンと変更履歴                     |
 | `nginx/sites-available/kvm-proxy`                 | JetKVM 統合用の nginx 設定                         |
 | `nginx/static/kvm-inject.js`                      | 切り替えボタンを注入する JavaScript                      |
 | `readme-img/`                                     | README 用の画像                                  |
@@ -198,8 +200,7 @@ KVM スイッチ付属のコントローラを分解し、基板を取り外し�
 > この手順は省略できます。設定ファイルがない場合は、起動時に設定用の SoftAP が立ち上がるので、[管理画面の設定機能](#network-wi-fiip-アドレスdns)から Wi-Fi などを設定できます (初回の設定手順は「[6. 管理画面へのアクセス](#6-管理画面へのアクセス)」を参照)。
 > ファイルシステムが未初期化の場合は、起動時に自動でフォーマットされます。
 
-1. [data.sample](/esp32-ip-kvm-switcher/data.sample) フォルダを `data` にリネームします。
-2. フォルダ内の [config.json](/esp32-ip-kvm-switcher/data.sample/config.json) を、自身の環境に合わせて編集します。
+`config.json` を使って初期設定したい場合は、`esp32-ip-kvm-switcher/data/config.json` を作成して次の項目を設定します。設定を使わずにファームウェアを書き込んだ場合は、起動後にSoftAP経由で設定できます。
 
 | 設定項目            | 設定内容                             | 設定値の例                  |
 | --------------- | -------------------------------- | :--------------------- |
@@ -210,7 +211,7 @@ KVM スイッチ付属のコントローラを分解し、基板を取り外し�
 | `auth_user`     | 管理画面の BASIC 認証のユーザ名              | admin                  |
 | `auth_password` | 管理画面の BASIC 認証のパスワード             | (ランダム文字列)              |
 
-すべての項目は省略可能で、省略した項目は既定値になります。次の項目は管理画面からも変更でき、変更すると `config.json` に自動保存されます。
+以下の項目は省略可能で、省略した項目は既定値になります。これらは管理画面からも変更でき、変更すると `config.json` に自動保存されます。
 
 | 設定項目            | 設定内容                                     | 既定値            |
 | --------------- | ---------------------------------------- | -------------- |
@@ -223,6 +224,9 @@ KVM スイッチ付属のコントローラを分解し、基板を取り外し�
 | `ntp_enabled`   | NTP クライアントの有効/無効 (`true` / `false`)      | `true`         |
 | `ntp_server1` / `ntp_server2` | NTP サーバ (`ntp_server2` は省略可) | `ntp.nict.jp` / `pool.ntp.org` |
 | `timezone`      | タイムゾーン (POSIX TZ 形式)                     | `JST-9`        |
+| `syslog_enabled` | Syslog 転送の有効/無効 (`true` / `false`) | `false` |
+| `syslog_server` | Syslog サーバのホスト名または IPv4 アドレス | (空) |
+| `syslog_port` | Syslog の UDP ポート | `514` |
 
 `hostname` と `mdns_domain` の既定値は、それぞれ `esp32-kvm` と `local` です。
 
@@ -242,29 +246,27 @@ KVM スイッチ付属のコントローラを分解し、基板を取り外し�
 Wi-Fi 設定済みの場合:
 
 ```
-Config loaded
-HOSTNAME: <hostname>
-MDNS_DOMAIN: <mdns_domain>
-Connecting to Wi-Fi (<wifi_ssid>)....
-Access page: http://xxx.xxx.xxx.xxx/
-mDNS started: http://<hostname>.<mdns_domain>/
-NTP started: ntp.nict.jp, pool.ntp.org (TZ=JST-9)
-Web server started
+[INFO] [CONFIG] Configuration loaded
+[INFO] [WIFI] Connecting to Wi-Fi (SSID: <wifi_ssid>)...
+[INFO] [WIFI] Connected; access page: http://xxx.xxx.xxx.xxx/
+[INFO] [MDNS] Started: http://<hostname>.<mdns_domain>/
+[INFO] [NTP] Started: ntp.nict.jp, pool.ntp.org (TZ=JST-9)
+[INFO] [WEB] Server started
 ```
 
 Wi-Fi 未設定の場合 (または接続に失敗した場合) は、設定用の SoftAP が起動します。
 
 ```
-Wi-Fi is not configured. Starting the setup AP
-Setup AP started: SSID=KVM-Setup-XXXXXX, URL=http://192.168.4.1/
-Web server started
+[WARN] [STARTUP] Wi-Fi is not configured; starting setup AP
+[INFO] [SETUP_AP] Started: SSID=KVM-Setup-XXXXXX, URL=http://192.168.4.1/
+[INFO] [WEB] Server started
 ```
 
 ### 6. 管理画面へのアクセス
 
 #### Wi-Fi 設定済みの場合
 
-コンソールに表示された `Access page` のアドレス (または `http://<hostname>.<mdns_domain>/`) に、Web ブラウザでアクセスします。BASIC 認証が求められるので、`config.json` で設定した `auth_user` と `auth_password` で認証してください (認証を設定していない場合は不要です)。
+コンソールに表示された `Access page` のアドレス (または `http://<hostname>.<mdns_domain>/`) に、Web ブラウザでアクセスします。BASIC 認証が求められるのは、`config.json` で `auth_user` と `auth_password` を設定した場合です (初期状態では認証なし)。
 
 #### Wi-Fi 未設定の場合 (初期設定)
 
@@ -311,6 +313,14 @@ Wi-Fi と IP アドレス/DNS の設定は、保存すると ESP32 が再起動�
 BASIC 認証のユーザー名とパスワード (8〜255 文字の ASCII) を設定します。パスワードを空欄にすると、現在のパスワードを維持します。ユーザー名を空にすると、認証が無効になります。保存後、ブラウザが新しい認証情報を要求します。
 
 > nginx 統合を使っている場合は、パスワードを変更したら、`kvm-proxy` の `Authorization` ヘッダーも更新してください。
+
+### Logging (Syslog 転送)
+
+管理画面の **Logging** タブまたは `config.json` で転送先を設定できます。RFC 5424 形式の Syslog メッセージを UDP で送信します (既定ポート 514)。アプリケーションログは `[LEVEL] [FEATURE] message` 形式で、例: `[INFO] [WIFI] Reconnected`。レベルは `INFO` (通常)、`WARN` (注意)、`ERROR` (失敗)、機能は `CONFIG`、`INPUT`、`EDID`、`WIFI`、`NETWORK`、`DNS`、`SETUP_AP`、`MDNS`、`NTP`、`SYSLOG`、`AUTH`、`OTA`、`WEB`、`BUTTON`、`STARTUP`、`SYSTEM` です。ローカルの Console Log には各行の現地時刻 (NTP 同期後) と起動後時間が付きます。NTP 未同期時は時刻が `---------- --:--:--` になります。Syslog の優先度は現状すべて informational (`<134>`) です。Syslog メッセージのタイムスタンプは UTC で、NTP 未同期時は `-` になります。サーバー名は Wi-Fi 接続時と転送設定保存時に名前解決されます。
+
+### GPIO (リレー出力)
+
+管理画面の **GPIO** タブで Input 1〜4 に割り当てる基板上の D ピン番号を選べます。候補には内部 GPIO 番号も併記されます。4つのピンは重複できず、BOOT ボタンやフラッシュ用の GPIO は候補から除外されます。保存後に ESP32 が再起動して反映されます。未設定の `config.json` では、従来どおり C6 は `[0, 1, 2, 21]` (D0〜D3)、S3 は `[1, 2, 3, 4]` (D0〜D3) が使われます。
 
 ### Console Log
 
@@ -379,7 +389,7 @@ KVM スイッチ本体の設定 (管理画面の **Factory Reset**) や、ファ
 | GET  | `/`                 | 管理画面                          | -                       |
 | GET  | `/api/input`        | 現在の入力チャンネルを取得                 | -                       |
 | POST | `/api/input`        | 入力チャンネルを切り替え (`{"channel": 1〜4}`) | 該当チャンネルを 300ms 押下       |
-| GET  | `/api/device`       | デバイス情報 (チップ・メモリ・ファームウェアバージョン) | -                       |
+| GET  | `/api/device`       | デバイス情報 (チップ・メモリ・稼働時間・ファームウェアバージョンとビルド番号) | -                       |
 | POST | `/api/edid/toggle`  | EDID エミュレーションの ON/OFF 切り替え    | PC1 ボタンを 3.3 秒長押し       |
 | POST | `/api/edid/refresh` | EDID の再読み込み                   | PC2 ボタンを 3.3 秒長押し       |
 | POST | `/api/edid/factory` | KVM スイッチのデフォルト設定初期化           | PC1 ボタンを 11 秒長押し        |
@@ -394,6 +404,10 @@ KVM スイッチ本体の設定 (管理画面の **Factory Reset**) や、ファ
 | POST | `/api/ntp/sync`     | NTP サーバと今すぐ同期                 | -                       |
 | GET  | `/api/account`      | 認証の有効/無効とユーザー名 (パスワードは返さない)   | -                       |
 | POST | `/api/account`      | アカウントを保存 (`{"user", "password"}`) | -                       |
+| GET  | `/api/syslog`       | Syslog 転送の設定 (有効/無効・サーバー・UDP ポート) | -                       |
+| POST | `/api/syslog`       | Syslog 転送の設定を保存 (`{"enabled", "server", "port"}`) | -                       |
+| GET  | `/api/gpio`         | リレー GPIO 割り当てと BOOT ボタン GPIO | - |
+| POST | `/api/gpio`         | リレー GPIO 割り当てを保存して再起動 (`{"relay_pins": [0, 1, 2, 21]}`) | - |
 
 ## (オプション) JetKVM 等の Web 管理画面との統合
 
